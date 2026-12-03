@@ -14,4 +14,7 @@ router.get("/status", authController.status);
 // GET /auth/funds — Get account balance/margin info
 router.get("/funds", authController.funds);
 
+// GET /auth/session — Internal: live Kite credentials for zeroda-feed (loopback only)
+router.get("/session", authController.session);
+
 module.exports = router;

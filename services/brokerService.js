@@ -1,4 +1,6 @@
 const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
 const logger = require("../utils/logger");
 
 // Kite Connect API Base URL
@@ -23,6 +25,68 @@ const instrumentsMaster = {
   BFO: null,
   lastLoaded: 0,
 };
+
+// ── Session persistence (survives process restarts until Kite's daily expiry) ──
+
+const SESSION_FILE = path.join(__dirname, "..", ".zeroda-session.json");
+
+function persistSession() {
+  try {
+    fs.writeFileSync(
+      SESSION_FILE,
+      JSON.stringify({ apiKey, accessToken, userId, userName, loginTime }),
+      "utf8"
+    );
+  } catch (err) {
+    logger.warn(`Failed to persist Kite session: ${err.message}`);
+  }
+}
+
+function clearPersistedSession() {
+  try {
+    if (fs.existsSync(SESSION_FILE)) fs.unlinkSync(SESSION_FILE);
+  } catch (err) {
+    logger.warn(`Failed to clear persisted Kite session: ${err.message}`);
+  }
+}
+
+// Restore session from disk, then validate in background — a stale token
+// (Kite expires sessions ~7:30am next day) gets cleared so callers see logged-out
+function restorePersistedSession() {
+  try {
+    if (!fs.existsSync(SESSION_FILE)) return;
+
+    const saved = JSON.parse(fs.readFileSync(SESSION_FILE, "utf8"));
+    if (!saved.apiKey || !saved.accessToken) return;
+
+    apiKey = saved.apiKey;
+    accessToken = saved.accessToken;
+    userId = saved.userId || null;
+    userName = saved.userName || null;
+    loginTime = saved.loginTime || null;
+    isLoggedIn = true;
+
+    logger.info("Restored persisted Kite session — validating...", { userId });
+
+    kiteRequest("/user/margins")
+      .then(() => logger.info("Persisted Kite session is still valid"))
+      .catch((err) => {
+        logger.warn(`Persisted Kite session is stale — clearing: ${err.message}`);
+        apiKey = null;
+        apiSecret = null;
+        accessToken = null;
+        userId = null;
+        userName = null;
+        isLoggedIn = false;
+        loginTime = null;
+        clearPersistedSession();
+      });
+  } catch (err) {
+    logger.warn(`Failed to restore persisted Kite session: ${err.message}`);
+  }
+}
+
+restorePersistedSession();
 
 // ── Helper: Make Kite API request ──────────────────────────────────────────
 
@@ -303,6 +367,8 @@ async function login({ apiKey: _apiKey, apiSecret: _apiSecret, requestToken, acc
     isLoggedIn = true;
     loginTime = new Date().toISOString();
 
+    persistSession();
+
     // Preload instruments in background for fast order resolution
     loadInstruments("NFO").catch(() => {});
     loadInstruments("BFO").catch(() => {});
@@ -342,6 +408,17 @@ function getStatus() {
   };
 }
 
+// Credentials for internal services (zeroda-feed) — only when logged in
+function getSessionCredentials() {
+  return {
+    isLoggedIn,
+    apiKey: isLoggedIn ? apiKey : null,
+    accessToken: isLoggedIn ? accessToken : null,
+    userId: isLoggedIn ? userId : null,
+    loginTime: isLoggedIn ? loginTime : null,
+  };
+}
+
 // ── Logout ─────────────────────────────────────────────────────────────────
 
 async function logout() {
@@ -363,6 +440,8 @@ async function logout() {
   userName = null;
   isLoggedIn = false;
   loginTime = null;
+
+  clearPersistedSession();
 
   logger.info("Zerodha broker session logged out", { wasLoggedIn });
   return { success: true, message: "Logged out" };
@@ -707,6 +786,7 @@ module.exports = {
   login,
   logout,
   getStatus,
+  getSessionCredentials,
   getFunds,
   ensureSession,
   placeOrder,
